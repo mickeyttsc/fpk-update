@@ -1465,7 +1465,91 @@ class DaemonRejected(RuntimeError):
         self.code = code
         self.raw = raw
         self.msg = msg or ""
-        super().__init__("应用中心拒绝（code=%s）：%s" % (code, self.msg or raw[:200]))
+        super().__init__("应用中心拒绝（code=%s）：%s"
+                         % (code, reject_text(code, self.msg, raw)))
+
+
+# 应用中心业务码 → 人话。
+#
+# 为什么需要这张表：应用中心的 msg 经常是空串（实测 install/update 路径大量如此），
+# 界面就会把整段 {"code":10900,"data":{...}} 原样甩给用户 —— 既看不懂也不知道
+# 该做什么。码值取自 /usr/trim/www/assets/index-*.js 的 ErrCode 常量表（本机实测
+# 136 个），这里只收录安装/升级/卸载这条链路上真会遇到的。
+# 有 msg 时一律优先用应用中心自己的措辞（它比我们更了解上下文）。
+APP_CENTER_CODE_HINTS = {
+    1: "应用中心内部错误，请稍后重试",
+    2: "应用中心授权不可用（登录态或授权失效），请到应用中心重新登录后再试",
+    11: "端口被占用，请先在应用设置里换一个端口",
+    12: "Docker 不可用（应用需要 Docker 但当前不可用）",
+    16: "参数不满足约束",
+    18: "找不到需要的文件",
+    19: "安装向导里还有必填项没填",
+    10100: "应用中心找不到这个安装包，请重新检测/下载后再试",
+    10101: "安装包主信息解析失败（包可能损坏）",
+    10104: "安装包里缺少图标",
+    10105: "安装包许可证信息校验失败",
+    10106: "安装包向导配置异常",
+    10111: "安装包格式异常",
+    10173: "与已安装的应用存在冲突",
+    10174: "依赖的应用不存在",
+    10233: "安装文件写入失败（检查目标存储空间是否可写、是否已满）",
+    10234: "安装目录权限异常",
+    10235: "该应用正在安装中，请等这次结束",
+    10236: "该应用已安装",
+    10300: "应用中心里找不到这个应用",
+    10331: "应用已在运行，无需再启动",
+    10351: "应用已经是停止状态",
+    10370: "该应用不支持升级",
+    10371: "当前版本不允许升级",
+    10372: "应用升级异常，请查看应用中心日志",
+    10373: "升级初始化失败",
+    10374: "升级回调执行失败（本安装包自身的升级脚本报错）",
+    10375: "该应用正在升级中",
+    10390: "该应用不允许卸载",
+    10391: "卸载异常",
+    10393: "卸载回调执行失败",
+    10500: "当前状态不支持该操作",
+    10900: "安装包校验需要刷新确认（第三方包未签名），已自动重试；仍失败请到应用中心手动安装一次",
+    11011: "目标存储空间不可用",
+    11012: "安装卷不可用（空间可能已被移除或只读）",
+    11013: "数据卷不可用",
+    12001: "读取 Docker 信息失败",
+    12003: "Docker 网络配置冲突",
+    14010: "当前状态下不允许停止该应用",
+    14020: "升级过程中不允许停止该应用",
+    14030: "卸载过程中不允许停止该应用",
+    14040: "停止应用失败",
+    16001: "系统版本不匹配（应用要求的 fnOS 版本更高）",
+    16002: "依赖的应用未启用",
+    16004: "依赖的应用未安装",
+    16006: "依赖的应用未停止",
+    20001: "存储空间不可用",
+    20002: "存储空间不足",
+    19100: "机器标识不匹配",
+}
+
+
+def reject_text(code, msg="", raw=""):
+    """把应用中心的拒绝结果变成一句能读懂的话。
+
+    优先用应用中心自己的 msg；为空时查码表；都查不到才给「未收录 + 原始码」，
+    不再整段回显 JSON（那是排障信息，不该出现在用户面前）。
+    """
+    if msg:
+        return msg
+    hint = APP_CENTER_CODE_HINTS.get(code)
+    if hint:
+        return hint
+    detail = ""
+    try:
+        env = json.loads(raw) if raw else {}
+        d = (env.get("data") or {}) if isinstance(env, dict) else {}
+        detail = str(d.get("outputText") or "").strip()
+    except (ValueError, AttributeError):
+        detail = ""
+    if detail:
+        return "应用中心错误（code=%s）：%s" % (code, detail[:200])
+    return "应用中心错误（code=%s，原因未给出；可查看应用中心日志）" % code
 
 
 def daemon_post(route, payload, timeout=HTTP_TIMEOUT):
@@ -1665,7 +1749,12 @@ def upgrade_via_daemon(fpk_path, appname, target_version, progress=None):
                 progress("upgrading", "正在升级… %s%%" % pct)
             time.sleep(2)
             continue
-        detail = st.get("message") or st.get("outputText") or ""
+        detail = (st.get("message") or st.get("outputText") or "").strip()
+        if not detail:
+            # status=3 = 任务被中止。最常见原因是包/签名校验没过，但守护进程不给原因，
+            # 这里补一句可操作的说明，别让界面只显示一个裸状态码。
+            detail = ("任务被应用中心中止（多为安装包校验未通过）；"
+                      "请到应用中心手动安装一次，或查看应用中心日志")
         raise RuntimeError("升级任务失败（status=%s）：%s" % (status, detail))
     if final is None:
         raise RuntimeError("升级任务超时未完成（已等待 15 分钟）")
