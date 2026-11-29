@@ -1458,7 +1458,18 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = s
 
 
-def daemon_call(route, payload, timeout=HTTP_TIMEOUT):
+class DaemonRejected(RuntimeError):
+    """应用中心返回非 0 的业务码。保留 code，便于调用方按码分支处理。"""
+
+    def __init__(self, code, msg, raw=""):
+        self.code = code
+        self.raw = raw
+        self.msg = msg or ""
+        super().__init__("应用中心拒绝（code=%s）：%s" % (code, self.msg or raw[:200]))
+
+
+def daemon_post(route, payload, timeout=HTTP_TIMEOUT):
+    """调一次守护进程，返回原始信封（不抛业务码），供需要按码重试的调用方使用。"""
     body = json.dumps(payload).encode("utf-8")
     conn = UnixHTTPConnection(DAEMON_SOCKET, timeout=timeout)
     try:
@@ -1470,12 +1481,16 @@ def daemon_call(route, payload, timeout=HTTP_TIMEOUT):
     finally:
         conn.close()
     try:
-        env = json.loads(raw)
+        return json.loads(raw), raw
     except ValueError:
         raise RuntimeError("应用中心返回非 JSON：%s" % raw[:200])
+
+
+def daemon_call(route, payload, timeout=HTTP_TIMEOUT):
+    env, raw = daemon_post(route, payload, timeout)
     code = env.get("code", -1)
     if code != 0:
-        raise RuntimeError("应用中心拒绝（code=%s）：%s" % (code, env.get("msg") or raw[:200]))
+        raise DaemonRejected(code, env.get("msg"), raw)
     return env.get("data") or {}
 
 
@@ -1522,39 +1537,121 @@ def upgrade_via_daemon(fpk_path, appname, target_version, progress=None):
     pkg_type = staged.get("packageType") or "app"
 
     say("precheck", "正在读取当前安装位置…")
-    info = daemon_call("/rpc/v1/update/info", {
-        "appName": appname,
-        "updateVersion": target_version,
-        "packageType": pkg_type,
-        "language": "zh-CN",
-    })
-    wizard = info.get("wizardInfo") or {}
-    volume = wizard.get("installedVolumeID")
-    if not isinstance(volume, int) or volume <= 0:
-        raise RuntimeError("取不到当前安装卷（installedVolumeID=%r），已中止以保护数据" % volume)
 
-    say("upgrading", "正在升级（%s → %s）…" % (wizard.get("version") or "?", target_version))
-    task = daemon_call("/rpc/v1/update/task", {
-        "appName": appname,
-        "updateVersion": target_version,
-        "packageType": pkg_type,
-        "systemParameters": {
+    # ── 未签名包的确认（fnOS 1.2.1202 起） ────────────────────────────────────
+    # update/info 会返回 packageVerification:
+    #   {status: "unsigned"|"invalid"|"unavailable"|"verified", reason, fingerprint}
+    # 第三方自建包一律 unsigned。不带保存确认就提交 update/task，任务会立刻中止
+    # （status=3），首个状态查询返回 code=10900 —— 界面表现就是
+    # 「应用中心拒绝 (code=10900)」+ 空 msg。网页端点「继续安装」后传的正是
+    # systemParameters.signatureConfirmation = packageVerification.fingerprint，
+    # 这里走同一条路。10900 的字面语义是「包校验需刷新并重新确认」，所以整个
+    # 「读 info → 提交任务 → 轮询」允许重来几次（与网页端的 for(;;) 重试等价）。
+    def fp_of(inf):
+        pv = inf.get("packageVerification") or {}
+        st = pv.get("status")
+        fp = pv.get("fingerprint")
+        return (fp if (st and st != "verified" and fp) else None), st
+
+    info = {}
+    task = {}
+    volume = None
+    for attempt in range(1, 4):
+        info = daemon_call("/rpc/v1/update/info", {
+            "appName": appname,
+            "updateVersion": target_version,
+            "packageType": pkg_type,
+            "language": "zh-CN",
+        })
+        wizard = info.get("wizardInfo") or {}
+        volume = wizard.get("installedVolumeID")
+        if not isinstance(volume, int) or volume <= 0:
+            raise RuntimeError("取不到当前安装卷（installedVolumeID=%r），已中止以保护数据"
+                               % volume)
+
+        fp, pv_status = fp_of(info)
+        if pv_status and pv_status != "verified":
+            say("precheck", "安装包未签名（%s），按应用中心要求提交确认…" % pv_status)
+
+        sp = {
             "agreedToProtocol": True,
             "installVolumeID": volume,
             "dataVolumeId": volume,
             "immediateStart": False,
-        },
-        "customParameters": [],
-        "language": "zh-CN",
-    })
+        }
+        if fp:
+            sp["signatureConfirmation"] = fp
+
+        say("upgrading", "正在升级（%s → %s）…"
+            % (wizard.get("version") or "?", target_version))
+        try:
+            task = daemon_call("/rpc/v1/update/task", {
+                "appName": appname,
+                "updateVersion": target_version,
+                "packageType": pkg_type,
+                "systemParameters": sp,
+                "customParameters": [],
+                "language": "zh-CN",
+            })
+        except DaemonRejected as exc:
+            if exc.code != 10900 or attempt == 3:
+                raise
+            say("precheck", "包校验需刷新，重新确认后重试（第 %d 次）…" % attempt)
+            time.sleep(2)
+            continue
+        if task.get("taskId"):
+            break
+        raise RuntimeError("应用中心未返回升级任务 ID")
+
     task_id = task.get("taskId")
     if not task_id:
         raise RuntimeError("应用中心未返回升级任务 ID")
 
     deadline = time.time() + 15 * 60
     final = None
+    need_resubmit = False
     while time.time() < deadline:
-        st = daemon_call("/rpc/v1/common/status", {"taskId": task_id})
+        try:
+            st = daemon_call("/rpc/v1/common/status", {"taskId": task_id})
+        except DaemonRejected as exc:
+            # 提交时没带（或带错）签名确认 → 任务被丢弃，状态查询返回 10900。
+            # 刷新 info 取新指纹重新提交一次（只重来一轮，避免无限循环）。
+            if exc.code == 10900 and not need_resubmit:
+                need_resubmit = True
+                say("precheck", "任务需要重新确认，正在刷新校验状态…")
+                time.sleep(2)
+                info = daemon_call("/rpc/v1/update/info", {
+                    "appName": appname,
+                    "updateVersion": target_version,
+                    "packageType": pkg_type,
+                    "language": "zh-CN",
+                })
+                fp, _ = fp_of(info)
+                wz = info.get("wizardInfo") or {}
+                vol2 = wz.get("installedVolumeID")
+                if isinstance(vol2, int) and vol2 > 0:
+                    volume = vol2
+                sp = {
+                    "agreedToProtocol": True,
+                    "installVolumeID": volume,
+                    "dataVolumeId": volume,
+                    "immediateStart": False,
+                }
+                if fp:
+                    sp["signatureConfirmation"] = fp
+                task = daemon_call("/rpc/v1/update/task", {
+                    "appName": appname,
+                    "updateVersion": target_version,
+                    "packageType": pkg_type,
+                    "systemParameters": sp,
+                    "customParameters": [],
+                    "language": "zh-CN",
+                })
+                task_id = task.get("taskId")
+                if not task_id:
+                    raise RuntimeError("重新提交后应用中心仍未返回任务 ID")
+                continue
+            raise
         status = st.get("status")
         pct = st.get("progress")
         if status == 2:
